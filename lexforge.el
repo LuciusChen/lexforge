@@ -1068,8 +1068,7 @@ Preserves PROPERTIES and context quote (BEGIN_QUOTE...END_QUOTE)."
         (nreverse words)))))
 
 (defun lexforge-org--parse-all-files ()
-  "Parse all org files and return alist of (group . words-list)."
-  (lexforge-org--ensure-directory)
+  "Read the vocabulary directory and return an alist of (group . words-list)."
   (let ((files (directory-files lexforge-words-directory t "\\.org$"))
         result)
     (dolist (file files)
@@ -1153,118 +1152,99 @@ Preserves PROPERTIES and context quote (BEGIN_QUOTE...END_QUOTE)."
     (when-let ((found (lexforge-org-find-word word)))
       (lexforge-org-get-lexforge-id word (car found)))))
 
+(defun lexforge-db--refresh-entry (db id group entry)
+  "Replace Org content for ENTRY, retaining ID and its reviews when present."
+  (let ((word (alist-get 'word entry))
+        (phonetic (alist-get 'phonetic entry))
+        (focus (alist-get 'focus entry)))
+    (if id
+        (sqlite-execute db
+          "UPDATE words SET word = ?, group_name = ?, phonetic = ?, focus = ? WHERE id = ?"
+          (list word group phonetic focus id))
+      (let ((card (lexforge-srs-new-card)))
+        (sqlite-execute db
+          "INSERT INTO words (uuid, word, vocab_id, group_name, phonetic, focus,
+                              due, stability, difficulty, state, step)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+          (list (lexforge-db--generate-uuid) word (alist-get 'vocab_id entry)
+                group phonetic focus (alist-get 'due card) (alist-get 'stability card)
+                (alist-get 'difficulty card) (alist-get 'state card) (alist-get 'step card))))
+      (setq id (caar (sqlite-select db "SELECT last_insert_rowid()"))))
+    (dolist (d (alist-get 'definitions entry))
+      (sqlite-execute db
+        "INSERT INTO definitions (uuid, word_id, part_of_speech, meaning) VALUES (?, ?, ?, ?)"
+        (list (lexforge-db--generate-uuid) id (alist-get 'pos d) (alist-get 'meaning d))))
+    (dolist (e (alist-get 'examples entry))
+      (sqlite-execute db
+        "INSERT INTO examples (uuid, word_id, sentence, translation) VALUES (?, ?, ?, ?)"
+        (list (lexforge-db--generate-uuid) id (alist-get 'en e) (alist-get 'zh e))))))
+
+(defun lexforge-db--apply-org (rebuild)
+  "Sync existing words with Org, also importing all content if REBUILD."
+  (let ((org-data (lexforge-org--parse-all-files))
+        (db (lexforge-db--ensure-connection))
+        (seen (make-hash-table :test 'equal))
+        (existing (make-hash-table :test 'equal))
+        (added 0) (updated 0) (moved 0) (renamed 0) (removed 0)
+        committed)
+    ;; Explicit SQL signals errors even when BEGIN or COMMIT is refused.
+    (sqlite-execute db "BEGIN")
+    (unwind-protect
+        (progn
+          (dolist (row (sqlite-select db "SELECT vocab_id, id, word, group_name FROM words"))
+            (when (string-blank-p (or (car row) ""))
+              (user-error "Existing card %s has no VOCAB_ID. Migrate it before syncing" (nth 2 row)))
+            (puthash (car row) (cdr row) existing))
+          (when rebuild
+            (sqlite-execute db "DELETE FROM definitions")
+            (sqlite-execute db "DELETE FROM examples"))
+          (pcase-dolist (`(,group . ,entries) org-data)
+            (dolist (entry entries)
+              (let ((vid (alist-get 'vocab_id entry))
+                    (word (alist-get 'word entry)))
+                (when (string-blank-p (or vid ""))
+                  (user-error "Missing VOCAB_ID for %s in %s.org" word group))
+                (when (gethash vid seen)
+                  (user-error "Duplicate VOCAB_ID %s for %s in %s.org" vid word group))
+                (puthash vid t seen)
+                (pcase-let ((`(,id ,old-word ,old-group) (gethash vid existing)))
+                  (cond
+                   (rebuild
+                    (lexforge-db--refresh-entry db id group entry)
+                    (if id (cl-incf updated) (cl-incf added)))
+                   (id
+                    (unless (equal old-word word)
+                      (lexforge-db--update-word-text id word)
+                      (cl-incf renamed))
+                    (unless (equal old-group group)
+                      (lexforge-db-set-word-group id group)
+                      (cl-incf moved))))))))
+          (maphash (lambda (vid row)
+                     (unless (gethash vid seen)
+                       (lexforge-db--delete-word-by-id (car row))
+                       (cl-incf removed)))
+                   existing)
+          (sqlite-execute db "COMMIT")
+          (setq committed t))
+      (unless committed (sqlite-execute db "ROLLBACK")))
+    (cond
+     (rebuild (message "Build complete: added %d, updated %d" added updated))
+     ((zerop (+ moved renamed removed)) (message "Sync complete, no changes"))
+     (t (message "Sync complete: moved %d, renamed %d, deleted %d" moved renamed removed)))))
+
 ;;;###autoload
 (defun lexforge-build ()
-  "Build SQLite database from org files.
-Parses all org files and populates SQLite with static content.
-Preserves existing FSRS state for known vocab_ids."
+  "Rebuild from Org files, preserving reviews by VOCAB_ID.
+Missing or duplicate IDs abort the operation."
   (interactive)
-  (lexforge-org--ensure-directory)
-  (let* ((org-data (lexforge-org--parse-all-files))
-         (db (lexforge-db--ensure-connection))
-         ;; Get existing FSRS states by vocab_id
-         (existing-fsrs (make-hash-table :test 'equal))
-         (added 0) (updated 0))
-    ;; Save existing FSRS states
-    (dolist (row (sqlite-select db "SELECT vocab_id, due, stability, difficulty, state, step, last_review, reps, lapses, suspended FROM words WHERE vocab_id IS NOT NULL"))
-      (puthash (nth 0 row) (cdr row) existing-fsrs))
-    ;; Clear and rebuild static content
-    (sqlite-execute db "DELETE FROM words")
-    (sqlite-execute db "DELETE FROM definitions")
-    (sqlite-execute db "DELETE FROM examples")
-    ;; Process each group
-    (dolist (group-data org-data)
-      (let ((group (car group-data))
-            (words (cdr group-data)))
-        (dolist (entry words)
-          (let* ((word (alist-get 'word entry))
-                 (lexforge-id (alist-get 'vocab_id entry))
-                 (phonetic (alist-get 'phonetic entry))
-                 (focus (alist-get 'focus entry))
-                 (defs (alist-get 'definitions entry))
-                 (exs (alist-get 'examples entry))
-                 (existing (gethash lexforge-id existing-fsrs))
-                 word-id)
-            ;; Insert word
-            (if existing
-                (progn
-                  ;; Restore with existing FSRS state
-                  (sqlite-execute db
-                    "INSERT INTO words (uuid, word, vocab_id, group_name, phonetic, focus, due, stability, difficulty, state, step, last_review, reps, lapses, suspended) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    (list (lexforge-db--generate-uuid) word lexforge-id group phonetic focus
-                          (nth 0 existing) (nth 1 existing) (nth 2 existing) (nth 3 existing)
-                          (nth 4 existing) (nth 5 existing) (nth 6 existing) (nth 7 existing) (nth 8 existing)))
-                  (cl-incf updated))
-              ;; New word with fresh FSRS state
-              (let ((new-card (lexforge-srs-new-card)))
-                (sqlite-execute db
-                  "INSERT INTO words (uuid, word, vocab_id, group_name, phonetic, focus, due, stability, difficulty, state, step, reps, lapses) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                  (list (lexforge-db--generate-uuid) word lexforge-id group phonetic focus
-                        (alist-get 'due new-card) (alist-get 'stability new-card)
-                        (alist-get 'difficulty new-card) (alist-get 'state new-card)
-                        (alist-get 'step new-card) 0 0)))
-              (cl-incf added))
-            ;; Get word id
-            (setq word-id (caar (sqlite-select db "SELECT id FROM words WHERE vocab_id = ?" (list lexforge-id))))
-            ;; Insert definitions
-            (dolist (d defs)
-              (sqlite-execute db
-                "INSERT INTO definitions (uuid, word_id, part_of_speech, meaning) VALUES (?, ?, ?, ?)"
-                (list (lexforge-db--generate-uuid) word-id (alist-get 'pos d) (alist-get 'meaning d))))
-            ;; Insert examples
-            (dolist (e exs)
-              (sqlite-execute db
-                "INSERT INTO examples (uuid, word_id, sentence, translation) VALUES (?, ?, ?, ?)"
-                (list (lexforge-db--generate-uuid) word-id (alist-get 'en e) (alist-get 'zh e))))))))
-    (message "Build complete: added %d, updated %d" added updated)))
+  (lexforge-db--apply-org t))
 
 ;;;###autoload
 (defun lexforge-sync ()
-  "Synchronize from org files to database using vocab_id.
-Updates group_name and word text if changed.
-Words deleted from org files will also be deleted from database."
+  "Sync moves, renames and deletions from Org by VOCAB_ID.
+Missing or duplicate IDs abort the operation."
   (interactive)
-  (lexforge-org--ensure-directory)
-  (let* ((org-data (lexforge-org--parse-all-files))  ; ((group . (entry ...)) ...)
-         (db (lexforge-db--ensure-connection))
-         (db-words (sqlite-select db "SELECT id, word, vocab_id, group_name FROM words"))
-         ;; Hash: vocab_id -> (group . word) from org files
-         (org-lexforge-map (make-hash-table :test 'equal))
-         (moved 0) (renamed 0) (removed 0))
-    ;; Build hash from org files
-    (dolist (group-data org-data)
-      (let ((group (car group-data))
-            (entries (cdr group-data)))
-        (dolist (entry entries)
-          (when-let ((vid (alist-get 'vocab_id entry)))
-            (puthash vid (cons group (alist-get 'word entry)) org-lexforge-map)))))
-    ;; Process each word in database
-    (dolist (row db-words)
-      (let* ((id (nth 0 row))
-             (db-word (nth 1 row))
-             (lexforge-id (nth 2 row))
-             (db-group (nth 3 row))
-             (org-entry (gethash lexforge-id org-lexforge-map)))
-        (cond
-         ;; vocab_id not in any org file → delete from db
-         ((not org-entry)
-          (lexforge-db--delete-word-by-id id)
-          (cl-incf removed))
-         (t
-          (let ((org-group (car org-entry))
-                (org-word (cdr org-entry)))
-            ;; Word text changed (renamed in org) → update
-            (when (and org-word (not (equal db-word org-word)))
-              (lexforge-db--update-word-text id org-word)
-              (cl-incf renamed))
-            ;; Group changed → update
-            (when (not (equal db-group org-group))
-              (lexforge-db-set-word-group id org-group)
-              (cl-incf moved)))))))
-    ;; Report
-    (if (and (= moved 0) (= renamed 0) (= removed 0))
-        (message "Sync complete, no changes")
-      (message "Sync complete: moved %d, renamed %d, deleted %d" moved renamed removed))))
+  (lexforge-db--apply-org nil))
 
 ;;;###autoload
 (defun lexforge-open-group (group)
